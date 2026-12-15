@@ -1,0 +1,728 @@
+openapi: 3.1.0
+info:
+  title: ENG-135180 Class Waitlist & SMS Notification API
+  version: 1.0.0
+  description: |
+    Architectural API contract for replacing manual paper/Excel studio waitlists with
+    an auditable PostgreSQL-backed waitlist and Twilio Mock SMS notification workflow.
+
+    ## Pagination
+    List endpoints (`GET /sessions`, `GET /sessions/{id}/waitlist`) use 1-based offset pagination
+    via `page` (default `1`) and `pageSize` (default `20`, max `100`). Every list response returns
+    `items` and `pagination` (`page`, `pageSize`, `totalItems`, `totalPages`, `hasNext`), including
+    explicit empty-state responses (`items: []`, `totalItems: 0`).
+
+    ## Retry & Backoff Guidance (Bad Connectivity / 3G)
+    - Mutating endpoints (`POST /sessions/{id}/waitlist`, `POST /jobs/notify-next`, `POST /waitlist/{id}/claim`)
+      support `Idempotency-Key` (UUID v4). Clients on flaky 3G networks MUST reuse the exact same
+      `Idempotency-Key` across retries of the same logical operation.
+    - Retry only on `429 Too Many Requests`, `503 Service Unavailable`, or network timeouts.
+      Do NOT retry `400`, `404`, `409`, or `422`.
+    - Honor the `Retry-After` response header when present; otherwise apply exponential backoff with
+      full jitter (`base = 500ms`, `factor = 2`, `maxDelay = 16000ms`, `maxAttempts = 4`).
+
+    ## Twilio Mock Contract & Deterministic Triggers
+    - Numbers ending in `0000` (e.g., `+15550100000`): Deterministic terminal failure (`FAILED`, `errorCode: "30008"`).
+    - Numbers ending in `9999` (e.g., `+15550109999`): Simulated gateway timeout / `503 Service Unavailable`.
+    - Numbers ending in `8888` (e.g., `+15550108888`): Accepted as `QUEUED`, followed by webhook `UNDELIVERED` (`errorCode: "30005"`).
+    - All other valid E.164 numbers: Accepted as `SENT` and transition to `DELIVERED` via webhook.
+
+servers:
+  - url: https://api.studio-waitlist.example.com/v1
+    description: Production / Staging API Gateway
+
+tags:
+  - name: Sessions
+    description: Scheduled fitness class sessions
+  - name: Waitlist
+    description: Class waitlist enrollment and spot claims
+  - name: NotificationJobs
+    description: Asynchronous SMS notification dispatch and status
+  - name: Webhooks
+    description: Twilio Mock delivery status callbacks
+
+paths:
+  /sessions:
+    get:
+      tags: [Sessions]
+      summary: List scheduled class sessions
+      operationId: listSessions
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+      responses:
+        '200':
+          description: Paginated list of scheduled class sessions (including empty state)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionPageResponse'
+              examples:
+                populated:
+                  summary: Populated class schedule
+                  value:
+                    items:
+                      - id: 11111111-1111-4111-8111-111111111111
+                        classTypeName: Morning Pilates
+                        capacity: 12
+                        enrolledCount: 12
+                        startsAt: '2026-12-20T09:00:00Z'
+                    pagination:
+                      page: 1
+                      pageSize: 20
+                      totalItems: 1
+                      totalPages: 1
+                      hasNext: false
+                empty:
+                  summary: Empty schedule state
+                  value:
+                    items: []
+                    pagination:
+                      page: 1
+                      pageSize: 20
+                      totalItems: 0
+                      totalPages: 0
+                      hasNext: false
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /sessions/{id}/waitlist:
+    parameters:
+      - $ref: '#/components/parameters/SessionIdParam'
+    post:
+      tags: [Waitlist]
+      summary: Join a class session waitlist
+      operationId: joinWaitlist
+      parameters:
+        - $ref: '#/components/parameters/OptionalIdempotencyKeyParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JoinWaitlistRequest'
+            example:
+              fullName: Alex Rivera
+              phoneE164: '+15550100101'
+      responses:
+        '201':
+          description: Member added to the waitlist in FIFO order
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WaitlistEntry'
+              example:
+                id: 22222222-2222-4222-8222-222222222222
+                sessionId: 11111111-1111-4111-8111-111111111111
+                memberId: 33333333-3333-4333-8333-333333333333
+                position: 1
+                status: WAITING
+                joinedAt: '2026-12-15T12:00:00Z'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+    get:
+      tags: [Waitlist]
+      summary: List waitlist entries for a class session
+      operationId: listSessionWaitlist
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+      responses:
+        '200':
+          description: Paginated waitlist entries for the session (including empty state)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WaitlistPageResponse'
+              examples:
+                populated:
+                  summary: Active waitlist entries
+                  value:
+                    items:
+                      - id: 22222222-2222-4222-8222-222222222222
+                        sessionId: 11111111-1111-4111-8111-111111111111
+                        memberId: 33333333-3333-4333-8333-333333333333
+                        position: 1
+                        status: WAITING
+                        joinedAt: '2026-12-15T12:00:00Z'
+                    pagination:
+                      page: 1
+                      pageSize: 20
+                      totalItems: 1
+                      totalPages: 1
+                      hasNext: false
+                empty:
+                  summary: Empty waitlist state
+                  value:
+                    items: []
+                    pagination:
+                      page: 1
+                      pageSize: 20
+                      totalItems: 0
+                      totalPages: 0
+                      hasNext: false
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+    delete:
+      tags: [Waitlist]
+      summary: Remove a member from a class session waitlist
+      operationId: leaveWaitlist
+      parameters:
+        - name: memberId
+          in: query
+          required: true
+          description: UUID of the member leaving the waitlist
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: Member removed from the waitlist
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /jobs/notify-next:
+    post:
+      tags: [NotificationJobs]
+      summary: Dispatch SMS notification to the next waiting member when a spot opens
+      operationId: notifyNextMember
+      parameters:
+        - $ref: '#/components/parameters/RequiredIdempotencyKeyParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NotifyNextRequest'
+            example:
+              sessionId: 11111111-1111-4111-8111-111111111111
+              claimWindowMinutes: 15
+      responses:
+        '202':
+          description: Notification job created and queued for Twilio Mock dispatch
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotificationJob'
+              example:
+                id: 44444444-4444-4444-8444-444444444444
+                entryId: 22222222-2222-4222-8222-222222222222
+                status: PENDING
+                attempts: 0
+                nextRetryAt: null
+                claimExpiresAt: '2026-12-15T12:15:00Z'
+                idempotencyKey: 8d6c2c3a-5f81-4f9e-9c12-000000000001
+                createdAt: '2026-12-15T12:00:00Z'
+                updatedAt: '2026-12-15T12:00:00Z'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /jobs/{id}:
+    get:
+      tags: [NotificationJobs]
+      summary: Get notification job status and SMS delivery attempts
+      operationId: getNotificationJob
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Notification job UUID
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Notification job details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotificationJob'
+              example:
+                id: 44444444-4444-4444-8444-444444444444
+                entryId: 22222222-2222-4222-8222-222222222222
+                status: DELIVERED
+                attempts: 1
+                nextRetryAt: null
+                claimExpiresAt: '2026-12-15T12:15:00Z'
+                idempotencyKey: 8d6c2c3a-5f81-4f9e-9c12-000000000001
+                createdAt: '2026-12-15T12:00:00Z'
+                updatedAt: '2026-12-15T12:00:04Z'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /webhooks/twilio-status:
+    post:
+      tags: [Webhooks]
+      summary: Receive Twilio Mock SMS delivery status callback
+      operationId: handleTwilioStatusWebhook
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TwilioStatusWebhook'
+            examples:
+              delivered:
+                summary: Successful delivery callback
+                value:
+                  providerSid: SM00000000000000000000000000000001
+                  toE164: '+15550100101'
+                  messageStatus: DELIVERED
+                  errorCode: null
+                  receivedAt: '2026-12-15T12:00:04Z'
+              undelivered:
+                summary: Deterministic carrier failure callback (suffix 8888)
+                value:
+                  providerSid: SM00000000000000000000000000008888
+                  toE164: '+15550108888'
+                  messageStatus: UNDELIVERED
+                  errorCode: '30005'
+                  receivedAt: '2026-12-15T12:00:04Z'
+      responses:
+        '200':
+          description: Webhook processed idempotently
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebhookAck'
+              example:
+                acknowledged: true
+                providerSid: SM00000000000000000000000000000001
+                jobStatus: DELIVERED
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /waitlist/{id}/claim:
+    post:
+      tags: [Waitlist]
+      summary: Confirm or decline an offered waitlist spot
+      operationId: claimWaitlistSpot
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Waitlist entry UUID
+          schema:
+            type: string
+            format: uuid
+        - $ref: '#/components/parameters/OptionalIdempotencyKeyParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ClaimSpotRequest'
+            example:
+              decision: CONFIRM
+      responses:
+        '200':
+          description: Spot claim or decline processed atomically
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WaitlistEntry'
+              example:
+                id: 22222222-2222-4222-8222-222222222222
+                sessionId: 11111111-1111-4111-8111-111111111111
+                memberId: 33333333-3333-4333-8333-333333333333
+                position: 1
+                status: CONFIRMED
+                joinedAt: '2026-12-15T12:00:00Z'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+components:
+  parameters:
+    SessionIdParam:
+      name: id
+      in: path
+      required: true
+      description: Class session UUID
+      schema:
+        type: string
+        format: uuid
+    PageParam:
+      name: page
+      in: query
+      required: false
+      description: 1-based page number
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    PageSizeParam:
+      name: pageSize
+      in: query
+      required: false
+      description: Number of items per page (1-100)
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    RequiredIdempotencyKeyParam:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Client-generated UUID v4 to guarantee idempotent execution across 3G retries
+      schema:
+        type: string
+        minLength: 8
+        maxLength: 128
+    OptionalIdempotencyKeyParam:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: Optional client-generated UUID v4 for safe retry deduplication
+      schema:
+        type: string
+        minLength: 8
+        maxLength: 128
+
+  responses:
+    BadRequest:
+      description: Malformed request syntax or invalid E.164 phone format
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+          example:
+            type: https://api.studio-waitlist.example.com/problems/invalid-request
+            title: Bad Request
+            status: 400
+            detail: phoneE164 must match E.164 format (+[1-9][0-9]{1,14}).
+            instance: /v1/sessions/11111111-1111-4111-8111-111111111111/waitlist
+    NotFound:
+      description: Referenced resource does not exist
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+          example:
+            type: https://api.studio-waitlist.example.com/problems/not-found
+            title: Resource Not Found
+            status: 404
+            detail: Class session 11111111-1111-4111-8111-111111111111 was not found.
+            instance: /v1/sessions/11111111-1111-4111-8111-111111111111/waitlist
+    Conflict:
+      description: State conflict (duplicate waitlist join, spot already claimed, or claim window expired)
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+          example:
+            type: https://api.studio-waitlist.example.com/problems/conflict
+            title: Conflict
+            status: 409
+            detail: Claim window expired; spot has already been offered to the next member.
+            instance: /v1/waitlist/22222222-2222-4222-8222-222222222222/claim
+    UnprocessableEntity:
+      description: Semantically invalid domain operation (e.g., class still has open capacity)
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+          example:
+            type: https://api.studio-waitlist.example.com/problems/unprocessable-entity
+            title: Unprocessable Entity
+            status: 422
+            detail: Class session still has open spots; enroll directly instead of joining waitlist.
+            instance: /v1/sessions/11111111-1111-4111-8111-111111111111/waitlist
+    TooManyRequests:
+      description: Rate limit exceeded; retry after Retry-After seconds
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying
+          schema:
+            type: integer
+            minimum: 1
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+          example:
+            type: https://api.studio-waitlist.example.com/problems/rate-limited
+            title: Too Many Requests
+            status: 429
+            detail: SMS dispatch rate limit exceeded. Retry with exponential backoff.
+            instance: /v1/jobs/notify-next
+    ServiceUnavailable:
+      description: Downstream SMS gateway or database temporarily unavailable
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying
+          schema:
+            type: integer
+            minimum: 1
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+          example:
+            type: https://api.studio-waitlist.example.com/problems/service-unavailable
+            title: Service Unavailable
+            status: 503
+            detail: Twilio Mock gateway timed out. Safe to retry with the same Idempotency-Key.
+            instance: /v1/jobs/notify-next
+
+  schemas:
+    ProblemDetails:
+      type: object
+      description: RFC 7807 Problem Details for HTTP APIs
+      required: [type, title, status, detail]
+      properties:
+        type:
+          type: string
+          format: uri
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        instance:
+          type: string
+
+    PaginationMeta:
+      type: object
+      required: [page, pageSize, totalItems, totalPages, hasNext]
+      properties:
+        page:
+          type: integer
+          minimum: 1
+        pageSize:
+          type: integer
+          minimum: 1
+        totalItems:
+          type: integer
+          minimum: 0
+        totalPages:
+          type: integer
+          minimum: 0
+        hasNext:
+          type: boolean
+
+    ClassSession:
+      type: object
+      required: [id, classTypeName, capacity, enrolledCount, startsAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        classTypeName:
+          type: string
+        capacity:
+          type: integer
+          minimum: 1
+        enrolledCount:
+          type: integer
+          minimum: 0
+        startsAt:
+          type: string
+          format: date-time
+
+    SessionPageResponse:
+      type: object
+      required: [items, pagination]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ClassSession'
+        pagination:
+          $ref: '#/components/schemas/PaginationMeta'
+
+    JoinWaitlistRequest:
+      type: object
+      required: [fullName, phoneE164]
+      properties:
+        fullName:
+          type: string
+          minLength: 1
+          maxLength: 120
+        phoneE164:
+          type: string
+          pattern: '^\+[1-9][0-9]{1,14}$'
+
+    WaitlistEntry:
+      type: object
+      required: [id, sessionId, memberId, position, status, joinedAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        sessionId:
+          type: string
+          format: uuid
+        memberId:
+          type: string
+          format: uuid
+        position:
+          type: integer
+          minimum: 1
+        status:
+          type: string
+          enum:
+            - WAITING
+            - NOTIFIED
+            - CONFIRMED
+            - EXPIRED
+            - DECLINED
+            - FAILED_NOTIFICATION
+            - CANCELLED
+        joinedAt:
+          type: string
+          format: date-time
+
+    WaitlistPageResponse:
+      type: object
+      required: [items, pagination]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/WaitlistEntry'
+        pagination:
+          $ref: '#/components/schemas/PaginationMeta'
+
+    NotifyNextRequest:
+      type: object
+      required: [sessionId]
+      properties:
+        sessionId:
+          type: string
+          format: uuid
+        claimWindowMinutes:
+          type: integer
+          minimum: 1
+          maximum: 60
+          default: 15
+
+    NotificationJob:
+      type: object
+      required:
+        - id
+        - entryId
+        - status
+        - attempts
+        - claimExpiresAt
+        - idempotencyKey
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: string
+          format: uuid
+        entryId:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [PENDING, SENT, DELIVERED, FAILED, CLAIMED, EXPIRED]
+        attempts:
+          type: integer
+          minimum: 0
+        nextRetryAt:
+          type: ['string', 'null']
+          format: date-time
+        claimExpiresAt:
+          type: string
+          format: date-time
+        idempotencyKey:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    TwilioStatusWebhook:
+      type: object
+      required: [providerSid, toE164, messageStatus, receivedAt]
+      properties:
+        providerSid:
+          type: string
+        toE164:
+          type: string
+          pattern: '^\+[1-9][0-9]{1,14}$'
+        messageStatus:
+          type: string
+          enum: [QUEUED, SENT, DELIVERED, UNDELIVERED, FAILED]
+        errorCode:
+          type: ['string', 'null']
+        receivedAt:
+          type: string
+          format: date-time
+
+    WebhookAck:
+      type: object
+      required: [acknowledged, providerSid, jobStatus]
+      properties:
+        acknowledged:
+          type: boolean
+        providerSid:
+          type: string
+        jobStatus:
+          type: string
+          enum: [PENDING, SENT, DELIVERED, FAILED, CLAIMED, EXPIRED]
+
+    ClaimSpotRequest:
+      type: object
+      required: [decision]
+      properties:
+        decision:
+          type: string
+          enum: [CONFIRM, DECLINE]

@@ -1,0 +1,16 @@
+{
+  "name": "eng-135180-contract-tests",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run",
+    "lint": "eslint ."
+  },
+  "devDependencies": {
+    "@scalar/openapi-parser": "latest",
+    "eslint": "^9.22.0",
+    "vitest": "^3.0.9",
+    "yaml": "^2.7.0"
+  }
+}
