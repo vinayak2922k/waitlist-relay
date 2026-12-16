@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="Architecture Handbook for ENG-135180 Class Waitlist SMS Notification Job (Twilio Mock).">
+  <title>ENG-135180 — Architecture Handbook | Class Waitlist SMS Notification Job</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <a href="#main-content" class="skip-link">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <span class="brand">ENG-135180 // Architecture Handbook</span>
+      <nav aria-label="Primary sections">
+        <ul class="nav-list">
+          <li><a class="nav-link" href="#requirements">Requirements</a></li>
+          <li><a class="nav-link" href="#erd">Interactive ERD</a></li>
+          <li><a class="nav-link" href="#api-explorer">API Explorer</a></li>
+          <li><a class="nav-link" href="#diagrams">Diagrams</a></li>
+          <li><a class="nav-link" href="#edge-cases">Edge Cases</a></li>
+          <li><a class="nav-link" href="#decisions">ADRs</a></li>
+        </ul>
+      </nav>
+      <button
+        id="theme-toggle"
+        type="button"
+        class="btn"
+        aria-label="Toggle dark or light monochrome theme"
+        aria-pressed="false"
+      >
+        Theme: Light
+      </button>
+    </div>
+  </header>
+
+  <main id="main-content" class="container">
+    <section class="hero" aria-labelledby="hero-title">
+      <p class="eyebrow">TICKET ENG-135180 // CAPSTONE 1 ARCHITECTURAL PLANNING</p>
+      <h1 id="hero-title">Class Waitlist SMS Notification Job (Twilio Mock)</h1>
+      <p class="lead">
+        Replacing error-prone paper and Excel studio waitlists with an auditable PostgreSQL 16
+        FIFO queue, deterministic Twilio Mock SMS dispatch, and idempotent claim-window state
+        transitions.
+      </p>
+      <div class="grid-3">
+        <article class="card">
+          <h3>Problem</h3>
+          <p>Manual paper and spreadsheet tracking causes lost waitlist entries, out-of-order offers, and double-booked class spots.</p>
+        </article>
+        <article class="card">
+          <h3>Architecture Stack</h3>
+          <p>Java 21, Spring Boot 3, PostgreSQL 16, Flyway Migrations, OpenAPI 3.1, and RFC 7807 Problem Details.</p>
+        </article>
+        <article class="card">
+          <h3>Reliability Guarantees</h3>
+          <p>Row-level locking (<code>FOR UPDATE SKIP LOCKED</code>), E.164 validation, and <code>Idempotency-Key</code> deduplication for flaky 3G clients.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="requirements" class="section" aria-labelledby="requirements-title">
+      <h2 id="requirements-title">1. Domain Requirements</h2>
+      <div class="grid-3">
+        <article class="card">
+          <h3>US-1: Member Joins Waitlist</h3>
+          <p><strong>Given</strong> a full class session and valid E.164 phone number, <strong>when</strong> a member joins with an <code>Idempotency-Key</code>, <strong>then</strong> a monotonic FIFO <code>WAITING</code> entry is persisted.</p>
+        </article>
+        <article class="card">
+          <h3>US-2: Spot Opens &amp; SMS Sent</h3>
+          <p><strong>Given</strong> an open spot and waiting members, <strong>when</strong> the dispatcher runs, <strong>then</strong> the lowest-position member is atomically locked, a <code>PENDING</code> job is created, and Twilio Mock sends the SMS.</p>
+        </article>
+        <article class="card">
+          <h3>US-3: Confirm or Expire</h3>
+          <p><strong>Given</strong> a <code>SENT</code> or <code>DELIVERED</code> job, <strong>when</strong> the member confirms before <code>claim_expires_at</code>, enrollment finalizes; otherwise the sweeper expires the job and notifies the next member.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="erd" class="section" aria-labelledby="erd-title">
+      <h2 id="erd-title">2. Interactive PostgreSQL 16 ERD</h2>
+      <p>Select a table below (keyboard or mouse) to inspect columns, constraints, <code>ON DELETE</code> rules, and index justifications.</p>
+      <div class="erd-layout">
+        <div id="erd-table-list" class="erd-table-list" role="tablist" aria-label="Database tables"></div>
+        <div id="erd-table-detail" class="card" role="tabpanel" aria-live="polite"></div>
+      </div>
+    </section>
+
+    <section id="api-explorer" class="section" aria-labelledby="api-title">
+      <h2 id="api-title">3. OpenAPI 3.1 Explorer &amp; Request Validator</h2>
+
+      <div class="toolbar">
+        <div class="field-group">
+          <label for="endpoint-search">Search Endpoints (method, path, or summary)</label>
+          <input
+            id="endpoint-search"
+            type="search"
+            placeholder="e.g. notify-next, waitlist, webhook"
+            aria-label="Search API endpoints"
+          >
+        </div>
+      </div>
+
+      <div id="api-skeleton" aria-busy="true" aria-label="Loading OpenAPI specification">
+        <div class="skeleton-block"></div>
+        <div class="skeleton-block"></div>
+        <div class="skeleton-block"></div>
+      </div>
+
+      <div id="api-empty-state" class="empty-state hidden" role="status" aria-live="polite">
+        No data found
+      </div>
+
+      <div id="api-endpoints-list" aria-live="polite"></div>
+
+      <div class="card">
+        <h3>Try-It Contract Validator</h3>
+        <p>Validate a sample <code>POST /sessions/{id}/waitlist</code> or <code>POST /jobs/notify-next</code> payload before dispatch.</p>
+        <form id="try-it-form" novalidate>
+          <div id="try-it-inline-error" class="inline-error hidden" role="alert"></div>
+          <div class="toolbar">
+            <div class="field-group">
+              <label for="try-session-id">Session UUID</label>
+              <input
+                id="try-session-id"
+                type="text"
+                placeholder="11111111-1111-4111-8111-111111111111"
+                aria-describedby="try-it-inline-error"
+              >
+            </div>
+            <div class="field-group">
+              <label for="try-phone">Member Phone (E.164)</label>
+              <input
+                id="try-phone"
+                type="text"
+                placeholder="+15550100101"
+                aria-describedby="try-it-inline-error"
+              >
+            </div>
+            <div class="field-group">
+              <label for="try-idempotency">Idempotency-Key</label>
+              <input
+                id="try-idempotency"
+                type="text"
+                placeholder="8d6c2c3a-5f81-4f9e-9c12-000000000001"
+                aria-describedby="try-it-inline-error"
+              >
+            </div>
+          </div>
+          <button type="submit" class="btn btn-primary">Validate Payload</button>
+          <div id="try-it-result" class="hidden" role="status" aria-live="polite"></div>
+        </form>
+      </div>
+    </section>
+
+    <section id="diagrams" class="section" aria-labelledby="diagrams-title">
+      <h2 id="diagrams-title">4. State Machine &amp; Sequence Diagrams</h2>
+      <div class="grid-2">
+        <article class="card">
+          <h3>Notification Job State Machine</h3>
+          <pre class="mermaid" aria-label="Notification Job state machine diagram">
+stateDiagram-v2
+    [*] --> PENDING : Spot opens / Member selected
+    PENDING --> SENT : Twilio Mock 201/202
+    PENDING --> PENDING : Transient error (retry)
+    PENDING --> FAILED : Terminal failure / retries exhausted
+    SENT --> DELIVERED : Webhook delivered
+    SENT --> FAILED : Webhook failed
+    SENT --> CLAIMED : Confirmed in window
+    SENT --> EXPIRED : Window expired / declined
+    DELIVERED --> CLAIMED : Confirmed in window
+    DELIVERED --> EXPIRED : Window expired / declined
+    FAILED --> [*]
+    EXPIRED --> [*]
+    CLAIMED --> [*]
+          </pre>
+        </article>
+        <article class="card">
+          <h3>Spot Opens → SMS → Claim Sequence</h3>
+          <pre class="mermaid" aria-label="Spot opens SMS claim sequence diagram">
+sequenceDiagram
+    autonumber
+    participant Client as Staff / Scheduler
+    participant API as Waitlist API
+    participant DB as PostgreSQL 16
+    participant Twilio as MockTwilioClient
+    participant Member as Member
+    Client->>API: POST /jobs/notify-next (Idempotency-Key)
+    API->>DB: SELECT ... FOR UPDATE SKIP LOCKED
+    DB-->>API: WaitlistEntry + NotificationJob (PENDING)
+    API-->>Client: 202 Accepted
+    API->>Twilio: sendSms(toE164, body)
+    Twilio-->>API: 202 (providerSid, SENT)
+    Twilio->>API: POST /webhooks/twilio-status (DELIVERED)
+    Member->>API: POST /waitlist/{id}/claim (CONFIRM)
+    API->>DB: Job -> CLAIMED, Entry -> CONFIRMED
+    API-->>Member: 200 OK
+          </pre>
+        </article>
+      </div>
+    </section>
+
+    <section id="edge-cases" class="section" aria-labelledby="edge-cases-title">
+      <h2 id="edge-cases-title">5. Edge-Case Matrix</h2>
+      <table>
+        <thead>
+          <tr>
+            <th scope="col">Unhappy Path</th>
+            <th scope="col">Failure Mode</th>
+            <th scope="col">Architectural Mitigation</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Empty Waitlist</td>
+            <td>Spot opens with zero <code>WAITING</code> entries</td>
+            <td>No-op dispatch, log <code>WAITLIST_EMPTY</code> to <code>audit_log</code>, leave spot open.</td>
+          </tr>
+          <tr>
+            <td>Twilio Failure / Timeouts</td>
+            <td><code>5xx</code>, <code>429</code>, or webhook <code>UNDELIVERED</code></td>
+            <td>Bounded exponential backoff on <code>PENDING</code>; terminal failure releases spot to next member.</td>
+          </tr>
+          <tr>
+            <td>Duplicate Phone Numbers</td>
+            <td>Same member joins a session waitlist twice</td>
+            <td><code>UNIQUE (session_id, member_id)</code> + <code>409 Conflict</code> Problem Details.</td>
+          </tr>
+          <tr>
+            <td>Invalid Phone Format</td>
+            <td>Non-E.164 phone submitted</td>
+            <td>OpenAPI pattern + PostgreSQL <code>CHECK (phone_e164 ~ '^\+[1-9][0-9]{1,14}$')</code>; <code>400 Bad Request</code>.</td>
+          </tr>
+          <tr>
+            <td>Late Reply After Expiry</td>
+            <td>Member confirms after <code>claim_expires_at</code></td>
+            <td>Transactional timestamp &amp; status check rejects with <code>409 Conflict</code>; no overbooking.</td>
+          </tr>
+          <tr>
+            <td>Race Condition</td>
+            <td>Two workers/claims target the same spot</td>
+            <td><code>FOR UPDATE SKIP LOCKED</code> + <code>enrolled_count &lt;= capacity</code> DB check constraint.</td>
+          </tr>
+          <tr>
+            <td>Flaky 3G Retries</td>
+            <td>Client drops response and retries <code>POST</code></td>
+            <td>Required <code>Idempotency-Key</code> header + <code>UNIQUE (idempotency_key)</code> returns original response.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="decisions" class="section" aria-labelledby="decisions-title">
+      <h2 id="decisions-title">6. Architectural Decision Records (ADRs)</h2>
+      <div class="grid-2">
+        <article class="card">
+          <h3>ADR-001: PostgreSQL SKIP LOCKED Queue</h3>
+          <p><strong>Decision:</strong> Use PostgreSQL 16 partial indexes and <code>FOR UPDATE SKIP LOCKED</code> instead of adding Redis/RabbitMQ for Capstone 1.</p>
+          <p><strong>Rationale:</strong> Eliminates dual-write consistency bugs between DB state and queue state while keeping FIFO ordering transactional.</p>
+        </article>
+        <article class="card">
+          <h3>ADR-002: Shared RFC 7807 Problem Details</h3>
+          <p><strong>Decision:</strong> Standardize all <code>4xx</code>/<code>5xx</code> errors on <code>application/problem+json</code>.</p>
+          <p><strong>Rationale:</strong> Uniform client error parsing and predictable retry/no-retry decisions on flaky mobile connections.</p>
+        </article>
+        <article class="card">
+          <h3>ADR-003: Idempotency-Key Enforcement</h3>
+          <p><strong>Decision:</strong> Require <code>Idempotency-Key</code> on <code>POST /jobs/notify-next</code> and support it on waitlist mutations.</p>
+          <p><strong>Rationale:</strong> Guarantees safe client retries over 3G without duplicate SMS dispatches.</p>
+        </article>
+        <article class="card">
+          <h3>ADR-004: Deterministic Twilio Mock Triggers</h3>
+          <p><strong>Decision:</strong> Encode deterministic outcomes by phone suffix (<code>0000</code> fail, <code>9999</code> timeout, <code>8888</code> undelivered).</p>
+          <p><strong>Rationale:</strong> Enables reproducible integration and QA testing without external SMS costs or flaky mocks.</p>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <footer class="container site-footer">
+    <p>ENG-135180 — Class Waitlist SMS Notification Job (Twilio Mock) // Capstone 1 Architectural Handbook</p>
+  </footer>
+
+  <script type="module" src="./app.js"></script>
+  <script type="module">
+    import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+    mermaid.initialize({ startOnLoad: true, theme: 'neutral' });
+  </script>
+</body>
+</html>
